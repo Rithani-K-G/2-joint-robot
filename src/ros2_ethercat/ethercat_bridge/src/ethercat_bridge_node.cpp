@@ -3,23 +3,28 @@
 #include <moveit_msgs/msg/display_trajectory.hpp>
 
 #include "ethercat_bridge/cia402_converter.hpp"
+#include <soem/soem.h>
 
-#include <iomanip>
 #include <memory>
-#include <sstream>
 #include <functional>
 #include <stdexcept>
+#include <string>
 #include <algorithm>
 
 class EthercatBridge : public rclcpp::Node
 {
 public:
 
-    EthercatBridge() : Node("ethercat_bridge")
+    EthercatBridge()
+        : Node("ethercat_bridge")
     {
         units_per_revolution_ =
-            this->declare_parameter<double>(
-                "command_units_per_revolution", 1.0);
+            declare_parameter<double>(
+                "command_units_per_revolution", 10000.0);
+
+        interface_name_ =
+            declare_parameter<std::string>(
+                "ethercat_interface", "enp3s0");
 
         if (units_per_revolution_ <= 0.0)
         {
@@ -27,8 +32,38 @@ public:
                 "command_units_per_revolution must be positive");
         }
 
-        subscription_ =
-            this->create_subscription<
+        // Initialize SOEM on the selected Ethernet interface.
+        if (!ecx_init(&context_, interface_name_.c_str()))
+        {
+            throw std::runtime_error(
+                "SOEM initialization failed. Check interface and permissions.");
+        }
+
+        soem_initialized_ = true;
+
+        RCLCPP_INFO(
+            get_logger(),
+            "SOEM initialized on interface: %s",
+            interface_name_.c_str());
+
+        // Scan for EtherCAT slaves.
+        const int slave_count = ecx_config_init(&context_);
+
+        RCLCPP_INFO(
+            get_logger(),
+            "EtherCAT slaves detected: %d",
+            slave_count);
+
+        if (slave_count == 0)
+        {
+            RCLCPP_WARN(
+                get_logger(),
+                "No EtherCAT slave detected. Continuing with read-only frame test.");
+        }
+
+        // Receive planned trajectories from MoveIt.
+        trajectory_subscription_ =
+            create_subscription<
                 moveit_msgs::msg::DisplayTrajectory>(
                 "/display_planned_path",
                 10,
@@ -37,163 +72,157 @@ public:
                     this,
                     std::placeholders::_1));
 
+        // Send a read-only EtherCAT broadcast every 100 ms.
+        ethercat_timer_ = create_wall_timer(
+            std::chrono::milliseconds(100),
+            std::bind(
+                &EthercatBridge::ethercat_transmit_callback,
+                this));
+
         RCLCPP_INFO(
-            this->get_logger(),
-            "EtherCAT bridge started. Waiting for planned trajectories.");
+            get_logger(),
+            "Bridge ready. Waiting for MoveIt trajectories and sending EtherCAT BRD frames.");
+    }
+
+    ~EthercatBridge()
+    {
+        if (soem_initialized_)
+        {
+            ecx_close(&context_);
+        }
     }
 
 private:
 
+    ecx_contextt context_{};
+
+    bool soem_initialized_ = false;
+
     double units_per_revolution_;
+
+    std::string interface_name_;
+
+    rclcpp::Subscription<
+        moveit_msgs::msg::DisplayTrajectory>::SharedPtr
+        trajectory_subscription_;
+
+    rclcpp::TimerBase::SharedPtr ethercat_timer_;
 
     void trajectory_callback(
         const moveit_msgs::msg::DisplayTrajectory::SharedPtr msg)
     {
         if (msg->trajectory.empty())
-        {
-            RCLCPP_WARN(
-                this->get_logger(),
-                "Received empty trajectory.");
             return;
-        }
 
-        const auto &joint_trajectory =
+        const auto &trajectory =
             msg->trajectory[0].joint_trajectory;
 
-        const auto &joint_names =
-            joint_trajectory.joint_names;
+        const auto &names = trajectory.joint_names;
 
-        auto joint1_it =
-            std::find(joint_names.begin(), joint_names.end(), "joint1");
+        auto j1 = std::find(
+            names.begin(), names.end(), "joint1");
 
-        auto joint2_it =
-            std::find(joint_names.begin(), joint_names.end(), "joint2");
+        auto j2 = std::find(
+            names.begin(), names.end(), "joint2");
 
-        if (joint1_it == joint_names.end() ||
-            joint2_it == joint_names.end())
+        if (j1 == names.end() || j2 == names.end())
         {
             RCLCPP_ERROR(
-                this->get_logger(),
-                "joint1 or joint2 not found in trajectory.");
+                get_logger(),
+                "joint1 or joint2 missing from trajectory.");
             return;
         }
 
-        const size_t joint1_index =
-            std::distance(joint_names.begin(), joint1_it);
+        const size_t index1 =
+            std::distance(names.begin(), j1);
 
-        const size_t joint2_index =
-            std::distance(joint_names.begin(), joint2_it);
+        const size_t index2 =
+            std::distance(names.begin(), j2);
 
         RCLCPP_INFO(
-            this->get_logger(),
-            "Received trajectory with %zu points.",
-            joint_trajectory.points.size());
+            get_logger(),
+            "Received trajectory: %zu points",
+            trajectory.points.size());
 
-        for (size_t i = 0;
-             i < joint_trajectory.points.size();
-             ++i)
+        for (size_t i = 0; i < trajectory.points.size(); ++i)
         {
-            const auto &point =
-                joint_trajectory.points[i];
+            const auto &point = trajectory.points[i];
 
             if (point.positions.size() <=
-                    std::max(joint1_index, joint2_index))
+                std::max(index1, index2))
             {
-                RCLCPP_WARN(
-                    this->get_logger(),
-                    "Skipping point %zu: position data is incomplete.",
-                    i);
                 continue;
             }
 
-            const double joint1_rad =
-                point.positions[joint1_index];
-
-            const double joint2_rad =
-                point.positions[joint2_index];
-
-            ethercat_bridge::RxPdoCsp pdo1{};
-            ethercat_bridge::RxPdoCsp pdo2{};
-
-            // Safe test value: drive remains disabled.
-            pdo1.control_word = 0x0000;
-            pdo2.control_word = 0x0000;
-
-            // CiA 402 Cyclic Synchronous Position mode.
-            pdo1.operation_mode = 8;
-            pdo2.operation_mode = 8;
-
             try
             {
-                pdo1.target_position =
+                const int32_t position1 =
                     ethercat_bridge::radians_to_position(
-                        joint1_rad, units_per_revolution_);
+                        point.positions[index1],
+                        units_per_revolution_);
 
-                pdo2.target_position =
+                const int32_t position2 =
                     ethercat_bridge::radians_to_position(
-                        joint2_rad, units_per_revolution_);
+                        point.positions[index2],
+                        units_per_revolution_);
+
+                RCLCPP_INFO(
+                    get_logger(),
+                    "Point %zu | J1: %.4f rad -> %d | J2: %.4f rad -> %d",
+                    i,
+                    point.positions[index1], position1,
+                    point.positions[index2], position2);
             }
             catch (const std::exception &e)
             {
                 RCLCPP_ERROR(
-                    this->get_logger(), "%s", e.what());
-                continue;
+                    get_logger(), "%s", e.what());
             }
-
-            const auto payload1 =
-                ethercat_bridge::serialize_csp(pdo1);
-
-            const auto payload2 =
-                ethercat_bridge::serialize_csp(pdo2);
-
-            std::ostringstream output1;
-            std::ostringstream output2;
-
-            for (const auto byte : payload1)
-            {
-                output1 << std::hex
-                        << std::setw(2)
-                        << std::setfill('0')
-                        << static_cast<int>(byte) << " ";
-            }
-
-            for (const auto byte : payload2)
-            {
-                output2 << std::hex
-                        << std::setw(2)
-                        << std::setfill('0')
-                        << static_cast<int>(byte) << " ";
-            }
-
-            RCLCPP_INFO(
-                this->get_logger(),
-                "Point %zu | Joint1: %.4f rad -> %d | Joint2: %.4f rad -> %d",
-                i,
-                joint1_rad, pdo1.target_position,
-                joint2_rad, pdo2.target_position);
-
-            RCLCPP_INFO(
-                this->get_logger(),
-                "Joint1 test payload: %s",
-                output1.str().c_str());
-
-            RCLCPP_INFO(
-                this->get_logger(),
-                "Joint2 test payload: %s",
-                output2.str().c_str());
         }
     }
 
-    rclcpp::Subscription<
-        moveit_msgs::msg::DisplayTrajectory>::SharedPtr subscription_;
+    void ethercat_transmit_callback()
+    {
+        // Read EtherCAT Type register (0x0000).
+        // BRD is a read-only broadcast command.
+        uint16_t ethercat_type = 0;
+
+        const int wkc = ecx_BRD(
+            &context_.port,
+            0x0000,
+            ECT_REG_TYPE,
+            sizeof(ethercat_type),
+            &ethercat_type,
+            EC_TIMEOUTRET);
+
+        RCLCPP_INFO_THROTTLE(
+            get_logger(),
+            *get_clock(),
+            2000,
+            "EtherCAT BRD frame transmitted | WKC: %d | Type: 0x%04X",
+            wkc,
+            ethercat_type);
+    }
 };
 
 int main(int argc, char *argv[])
 {
     rclcpp::init(argc, argv);
 
-    rclcpp::spin(
-        std::make_shared<EthercatBridge>());
+    try
+    {
+        auto node =
+            std::make_shared<EthercatBridge>();
+
+        rclcpp::spin(node);
+    }
+    catch (const std::exception &e)
+    {
+        RCLCPP_ERROR(
+            rclcpp::get_logger("ethercat_bridge"),
+            "Error: %s",
+            e.what());
+    }
 
     rclcpp::shutdown();
 
